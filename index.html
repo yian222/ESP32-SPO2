@@ -241,7 +241,70 @@
     .btn-beat-std { background: #0f766e; border-color: #2dd4bf; }
     .btn-beat-high { background: #0369a1; border-color: #38bdf8; }
     .btn-alarm-on { background: #b45309; border-color: #f59e0b; }
+    .btn-tg-on { background: #0284c7; border-color: #38bdf8; }
     .btn-export { background: #1d4ed8; border-color: #60a5fa; }
+
+    /* Telegram 設定折疊區 */
+    .tg-panel {
+      display: none;
+      background: #0f172a;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 10px;
+      margin-top: 2px;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .tg-panel.open { display: flex; }
+    .tg-panel input {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid #334155;
+      background: #020617;
+      color: #f8fafc;
+      font-family: "Courier New", monospace;
+      font-size: 12px;
+    }
+    .tg-status { color: #94a3b8; font-size: 11px; }
+
+    /* Bluefy / iOS 備援 CSV 彈窗 */
+    .modal-bg {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.82);
+      z-index: 999;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .modal-bg.open { display: flex; }
+    .modal-box {
+      width: 100%;
+      max-width: 480px;
+      background: #0f172a;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .modal-box textarea {
+      width: 100%;
+      height: 180px;
+      background: #020617;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 8px;
+      font-family: "Courier New", monospace;
+      font-size: 12px;
+      resize: none;
+    }
+
     .footer-info {
       display: flex;
       justify-content: space-between;
@@ -331,6 +394,22 @@
         <button id="soundBtn" onclick="toggleSound()">警示音：關</button>
       </div>
       <div class="btn-row">
+        <button id="tgToggleBtn" onclick="toggleTelegramAlert()">Telegram 警報：關</button>
+        <button onclick="toggleTgSettings()">⚙️ Telegram 設定</button>
+      </div>
+
+      <div id="tgPanel" class="tg-panel">
+        <div style="color:#38bdf8;font-weight:700;">Telegram Bot 推播設定（僅存於本機瀏覽器）</div>
+        <input id="tgToken" type="password" placeholder="輸入 Bot Token (例如 123456:ABC-DEF...)">
+        <input id="tgChatId" type="text" placeholder="輸入 Chat ID (例如 987654321)">
+        <div class="btn-row">
+          <button class="btn-tg-on" onclick="saveTgConfig()">儲存設定</button>
+          <button onclick="testTelegramAlert()">發送測試訊息</button>
+        </div>
+        <div id="tgStatus" class="tg-status">異常門檻：SpO₂ &lt; 94% 或 HR &gt; 120 / &lt; 50（每 30 秒最多推播一次）</div>
+      </div>
+
+      <div class="btn-row">
         <button class="btn-export" onclick="exportCSV()">匯出 CSV 數據</button>
         <button onclick="clearLogs()">清除紀錄</button>
       </div>
@@ -339,6 +418,18 @@
     <div class="footer-info">
       <span id="logInfo">LOG: 0 筆</span>
       <span id="bleInfo">BLE: 未連線</span>
+    </div>
+  </div>
+
+  <!-- iOS / Bluefy CSV 備援複製視窗 -->
+  <div id="csvModal" class="modal-bg">
+    <div class="modal-box">
+      <div style="font-size:14px;font-weight:700;color:#38bdf8;">CSV 數據（Bluefy / iOS 備援匯出）</div>
+      <textarea id="csvTextarea" readonly></textarea>
+      <div class="btn-row">
+        <button class="btn-export" onclick="copyCsvText()">📋 一鍵複製全部</button>
+        <button onclick="closeCsvModal()">關閉</button>
+      </div>
     </div>
   </div>
 
@@ -356,6 +447,10 @@
 
     let soundEnabled = false;
     let beatMode = 0;
+    let tgEnabled = false;
+    let lastTgAlertMs = 0;
+    const TG_COOLDOWN_MS = 30000; // 30 秒冷卻避免洗版
+
     let audioCtx = null;
     let logs = [];
     let lastSeq = -1;
@@ -363,6 +458,10 @@
     let lastBeatSoundMs = 0;
     let lastAxisUpdateMs = 0;
     let latestData = { measuring: false, finger: false, hr: 0, spo2: 0, sqi: 0 };
+
+    // 載入已儲存的 Telegram 設定
+    document.getElementById('tgToken').value = localStorage.getItem('tg_token') || '';
+    document.getElementById('tgChatId').value = localStorage.getItem('tg_chat_id') || '';
 
     const canvas = document.getElementById('ppgCanvas');
     const ctx = canvas.getContext('2d');
@@ -529,10 +628,11 @@
 
     requestAnimationFrame(renderLoop);
 
+    // 每 200ms 刷新一次系統時間，消除不同時間開啟網頁造成的秒數相位差
     function updateClock() {
       document.getElementById('clock').textContent = new Date().toTimeString().split(' ')[0];
     }
-    setInterval(updateClock, 1000);
+    setInterval(updateClock, 200);
     updateClock();
 
     function ensureAudioCtx() {
@@ -612,6 +712,70 @@
         btn.textContent = '警示音：關';
         btn.className = '';
       }
+    }
+
+    // ====== Telegram 警報設定與推播 ======
+    function toggleTgSettings() {
+      document.getElementById('tgPanel').classList.toggle('open');
+    }
+
+    function saveTgConfig() {
+      const token = document.getElementById('tgToken').value.trim();
+      const chatId = document.getElementById('tgChatId').value.trim();
+      localStorage.setItem('tg_token', token);
+      localStorage.setItem('tg_chat_id', chatId);
+      document.getElementById('tgStatus').textContent = '✅ 已儲存設定於本機瀏覽器。';
+    }
+
+    function toggleTelegramAlert() {
+      const token = document.getElementById('tgToken').value.trim();
+      const chatId = document.getElementById('tgChatId').value.trim();
+      if (!tgEnabled && (!token || !chatId)) {
+        document.getElementById('tgPanel').classList.add('open');
+        alert('請先填入 Telegram Bot Token 與 Chat ID 並按儲存！');
+        return;
+      }
+      tgEnabled = !tgEnabled;
+      const btn = document.getElementById('tgToggleBtn');
+      if (tgEnabled) {
+        btn.textContent = 'Telegram 警報：開';
+        btn.className = 'btn-tg-on';
+      } else {
+        btn.textContent = 'Telegram 警報：關';
+        btn.className = '';
+      }
+    }
+
+    async function sendTelegramMessage(text, isTest = false) {
+      const token = document.getElementById('tgToken').value.trim();
+      const chatId = document.getElementById('tgChatId').value.trim();
+      if (!token || !chatId) {
+        if (isTest) alert('請先填入 Bot Token 與 Chat ID！');
+        return;
+      }
+      try {
+        const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: chatId, text: text })
+        });
+        const data = await res.json();
+        if (isTest) {
+          document.getElementById('tgStatus').textContent = data.ok
+            ? '✅ 測試訊息已成功送出！請檢查 Telegram。'
+            : `❌ 發送失敗：${data.description || '請檢查 Token 與 Chat ID'}`;
+        }
+      } catch (err) {
+        if (isTest) {
+          document.getElementById('tgStatus').textContent = '❌ 網路連線失敗，請確認裝置有連上網路。';
+        }
+      }
+    }
+
+    function testTelegramAlert() {
+      saveTgConfig();
+      const ts = new Date().toLocaleString('zh-TW');
+      sendTelegramMessage(`🧪 [ESP32-S3 PLUS 測試通知]\n連線正常！\n時間：${ts}`, true);
     }
 
     function updatePiMeter(level) {
@@ -802,11 +966,20 @@
           statusBar.className = 'status-bar alarm-active';
           statusText.textContent = '⚠️ ALARM · 偵測到生理數值異常！';
           liveDot.className = 'dot dot-alert';
+
           const nowMs = performance.now();
           if (soundEnabled && nowMs - lastAlarmMs > 1200) {
             lastAlarmMs = nowMs;
             playMonitorTone(1560, 140, 'triangle', 0.95);
             setTimeout(() => playMonitorTone(1560, 140, 'triangle', 0.95), 210);
+          }
+
+          // 觸發 Telegram 異常推播（30 秒冷卻）
+          if (tgEnabled && (nowMs - lastTgAlertMs > TG_COOLDOWN_MS || lastTgAlertMs === 0)) {
+            lastTgAlertMs = nowMs;
+            const ts = new Date().toLocaleTimeString('zh-TW', { hour12: false });
+            const msg = `⚠️ [ESP32-S3 PLUS 生理異常警報]\n時間：${ts}\n心率 (HR)：${d.hr} bpm\n血氧 (SpO₂)：${d.spo2} %\n電量：${d.battPct}%`;
+            sendTelegramMessage(msg, false);
           }
         } else {
           statusBar.className = 'status-bar';
@@ -831,7 +1004,8 @@
       }
     }
 
-    function exportCSV() {
+    // 相容電腦、Android 與 iOS Bluefy 的三層匯出機制
+    async function exportCSV() {
       if (logs.length === 0) {
         alert('目前還沒有記錄到有效數據喔！請先放上手指量測幾秒。');
         return;
@@ -839,6 +1013,29 @@
       let csv = '\uFEFF時間,心率(BPM),血氧(%),訊號品質\n';
       logs.forEach(r => { csv += `${r.time},${r.hr},${r.spo2},${r.sqi}\n`; });
 
+      const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
+
+      // 1. iOS / Bluefy 優先嘗試原生分享檔案
+      if (isIOS && navigator.share && navigator.canShare) {
+        try {
+          const file = new File([csv], 'ESP32_PPG_Data.csv', { type: 'text/csv;charset=utf-8' });
+          if (navigator.canShare({ files: [file] })) {
+            await navigator.share({ files: [file], title: 'ESP32_PPG_Data.csv' });
+            return;
+          }
+        } catch (err) {
+          if (err.name === 'AbortError') return; // 使用者自行取消分享
+        }
+      }
+
+      // 2. 若為 iOS / Bluefy 且不支援原生分享，直接彈出複製視窗
+      if (isIOS) {
+        document.getElementById('csvTextarea').value = csv.replace('\uFEFF', '');
+        document.getElementById('csvModal').classList.add('open');
+        return;
+      }
+
+      // 3. 電腦與 Android 維持標準檔案下載
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -852,6 +1049,23 @@
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
       }, 3000);
+    }
+
+    async function copyCsvText() {
+      const ta = document.getElementById('csvTextarea');
+      ta.select();
+      ta.setSelectionRange(0, 99999);
+      try {
+        await navigator.clipboard.writeText(ta.value);
+        alert('✅ 已複製全部 CSV 數據！可直接貼到備忘錄、Excel 或 LINE。');
+      } catch (e) {
+        document.execCommand('copy');
+        alert('✅ 已複製全部 CSV 數據！');
+      }
+    }
+
+    function closeCsvModal() {
+      document.getElementById('csvModal').classList.remove('open');
     }
 
     function clearLogs() {
