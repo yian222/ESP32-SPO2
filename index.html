@@ -1,387 +1,862 @@
-#include <Wire.h>
-#include <BLEDevice.h>
-#include <BLEServer.h>
-#include <BLEUtils.h>
-#include <BLE2902.h>
-#include "MAX30105.h"
-#include "spo2_algorithm.h"
-
-// ====== 1. BLE 裝置名稱與 UUID（須與網頁端完全一致） ======
-#define BLE_DEVICE_NAME   "ESP32_SpO2_Monitor"
-#define SERVICE_UUID      "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
-#define CHAR_UUID_RX      "6e400002-b5a3-f393-e0a9-e50e24dcca9e" // 網頁 -> ESP32 指令
-#define CHAR_UUID_TX      "6e400003-b5a3-f393-e0a9-e50e24dcca9e" // ESP32 -> 網頁 數據
-
-// 電量分壓設定
-const int BATT_PIN = A0;              // XIAO ESP32-S3 的 D0 (A0) 腳位
-const float BATT_CALIBRATION = 2.00;  // 兩顆 10kΩ 對半折壓倍率
-const float BATT_MIN_V = 3.30;        // 0% 沒電電壓
-const float BATT_MAX_V = 4.20;        // 100% 滿電電壓
-
-MAX30105 particleSensor;
-
-BLEServer* pServer = nullptr;
-BLECharacteristic* pTxChar = nullptr;
-bool deviceConnected = false;
-bool oldDeviceConnected = false;
-volatile bool toggleRequested = false;
-
-// 25Hz 緩衝區（100 筆 = 4 秒，之後每 1 秒滑動更新 25 筆）
-const int32_t BUFFER_LEN = 100;
-uint32_t irBuffer[BUFFER_LEN];
-uint32_t redBuffer[BUFFER_LEN];
-int sampleIdx = 0;
-
-// 去基線 PPG 波形（80 筆，每次 BLE 傳送最新 25 筆 = 1 秒）
-const int WAVE_LEN = 80;
-int waveBuf[WAVE_LEN] = {0};
-uint32_t dataSeq = 0;
-
-// 平滑濾波數值（EMA）
-float emaHR = 0;
-float emaSpO2 = 0;
-
-// 顯示數值與系統狀態
-int32_t spo2 = 0, dummyHR = 0;
-int8_t validSPO2 = 0, validDummyHR = 0;
-int displayHR = 0, displaySpO2 = 0;
-int signalQuality = 0;       // 0=過弱/未貼合, 1=微弱, 2=良好
-bool isMeasuring = true;
-bool fingerDetected = false;
-
-// 電量與無手指狀態推送計時
-float battVoltage = 0.0;
-int battPercent = 0;
-unsigned long lastBattReadMs = 0;
-unsigned long lastIdlePushMs = 0;
-const unsigned long BATT_INTERVAL_MS = 3000;
-
-void updateBatteryStatus() {
-  uint32_t sumMv = 0;
-  const int samples = 16;
-  for (int i = 0; i < samples; i++) {
-    sumMv += analogReadMilliVolts(BATT_PIN);
-  }
-  float rawVolt = ((sumMv / (float)samples) / 1000.0f) * BATT_CALIBRATION;
-
-  if (battVoltage == 0.0f) {
-    battVoltage = rawVolt;
-  } else {
-    battVoltage = battVoltage * 0.7f + rawVolt * 0.3f;
-  }
-
-  int pct = (int)round((battVoltage - BATT_MIN_V) / (BATT_MAX_V - BATT_MIN_V) * 100.0f);
-  battPercent = constrain(pct, 0, 100);
-}
-
-// ====== 2. BLE 回呼函式 ======
-class ServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer* server) override {
-    deviceConnected = true;
-    Serial.println(">>> BLE 已連線");
-  }
-  void onDisconnect(BLEServer* server) override {
-    deviceConnected = false;
-    Serial.println(">>> BLE 已斷線");
-  }
-};
-
-class RxCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic* pChar) override {
-    String cmd = String(pChar->getValue().c_str());
-    cmd.trim();
-    if (cmd == "T") {
-      toggleRequested = true;
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>生理監視器 | ESP32-S3 PLUS (BLE)</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #000000;
+      color: #e2e8f0;
+      margin: 0;
+      padding: 12px;
+      display: flex;
+      justify-content: center;
     }
-  }
-};
-
-// 將 JSON 以換行結尾並分包（20 bytes/包）安全送出，相容所有裝置 MTU
-void sendBleJson(bool includeWave) {
-  if (!deviceConnected || pTxChar == nullptr) return;
-
-  String json;
-  json.reserve(320);
-  json = "{";
-  json += "\"seq\":" + String(dataSeq) + ",";
-  json += "\"measuring\":" + String(isMeasuring ? "true" : "false") + ",";
-  json += "\"finger\":" + String(fingerDetected ? "true" : "false") + ",";
-  json += "\"hr\":" + String(displayHR) + ",";
-  json += "\"spo2\":" + String(displaySpO2) + ",";
-  json += "\"sqi\":" + String(signalQuality) + ",";
-  json += "\"battV\":" + String(battVoltage, 2) + ",";
-  json += "\"battPct\":" + String(battPercent) + ",";
-  json += "\"wave\":[";
-  if (includeWave) {
-    // 只傳最新 25 筆（1 秒波形）大幅降低藍牙封包量
-    for (int i = WAVE_LEN - 25; i < WAVE_LEN; i++) {
-      json += String(waveBuf[i]);
-      if (i < WAVE_LEN - 1) json += ",";
+    .monitor {
+      width: 100%;
+      max-width: 560px;
+      background: #05070a;
+      border: 2px solid #1e293b;
+      border-radius: 14px;
+      padding: 14px;
+      box-shadow: 0 0 28px rgba(34, 211, 238, 0.08);
     }
-  }
-  json += "]}\n";
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid #1e293b;
+      padding-bottom: 10px;
+      margin-bottom: 12px;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .title-group { display: flex; align-items: center; gap: 8px; }
+    .top-right { display: flex; align-items: center; gap: 8px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 8px #22c55e; }
+    .dot-off { background: #64748b; box-shadow: none; }
+    .dot-alert { background: #ef4444; box-shadow: 0 0 10px #ef4444; animation: blink 0.6s infinite; }
+    @keyframes blink { 50% { opacity: 0.2; } }
+    .brand { font-size: 14px; font-weight: 700; letter-spacing: 0.8px; color: #f8fafc; }
+    .clock { font-family: "Courier New", monospace; font-size: 14px; font-weight: bold; color: #94a3b8; }
 
-  const int chunkSize = 20;
-  int totalLen = json.length();
-  for (int i = 0; i < totalLen; i += chunkSize) {
-    if (!deviceConnected) break;
-    int len = min(chunkSize, totalLen - i);
-    pTxChar->setValue((uint8_t*)(json.c_str() + i), len);
-    pTxChar->notify();
-    delay(6);
-  }
-}
+    .batt-tag {
+      font-family: "Courier New", monospace;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      color: #cbd5e1;
+    }
+    .batt-ok { color: #34d399; border-color: #065f46; background: #022c22; }
+    .batt-mid { color: #fbbf24; border-color: #92400e; background: #451a03; }
+    .batt-low { color: #fca5a5; border-color: #ef4444; background: #7f1d1d; animation: blink 1s infinite; }
 
-// ====== 3. 25Hz PPG 波峰心率演算法 + 波形提取 + 訊號品質評估 ======
-float calcHeartRate25Hz(uint32_t* buf, int len, float* outMaxAc, int* outSqi) {
-  float smooth[BUFFER_LEN];
-  float ac[BUFFER_LEN] = {0};
+    .status-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+      padding: 7px 12px;
+      margin-bottom: 12px;
+      font-size: 13px;
+    }
+    .status-bar.alarm-active {
+      background: #7f1d1d;
+      border-color: #ef4444;
+      color: #ffffff;
+      font-weight: bold;
+    }
+    .sqi-tag { font-size: 12px; padding: 2px 8px; border-radius: 4px; background: #1e293b; color: #cbd5e1; }
+    .sqi-good { background: #064e3b; color: #34d399; }
+    .sqi-weak { background: #78350f; color: #fbbf24; }
 
-  smooth[0] = buf[0];
-  smooth[len - 1] = buf[len - 1];
-  for (int i = 1; i < len - 1; i++) {
-    smooth[i] = (buf[i - 1] + buf[i] + buf[i + 1]) / 3.0f;
-  }
+    .vitals {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .vital-card {
+      background: #080c12;
+      border: 1px solid #1e293b;
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .vital-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .hr-color { color: #22c55e; }
+    .spo2-color { color: #22d3ee; }
+    .heart-icon { display: inline-block; transition: transform 0.08s ease; font-size: 16px; }
+    .vital-body {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      margin-top: 4px;
+    }
+    .limits {
+      font-family: "Courier New", monospace;
+      font-size: 11px;
+      line-height: 1.35;
+      color: #64748b;
+      text-align: left;
+    }
+    .big-num {
+      font-family: "Courier New", Consolas, monospace;
+      font-size: 52px;
+      font-weight: 800;
+      line-height: 1;
+      letter-spacing: -2px;
+      transition: transform 0.08s ease;
+    }
 
-  float maxAc = 0;
-  for (int i = 8; i < len - 8; i++) {
-    float sum = 0;
-    for (int j = i - 7; j <= i + 7; j++) sum += smooth[j];
-    float baseline = sum / 15.0f;
-    ac[i] = baseline - smooth[i];
-    if (ac[i] > maxAc) maxAc = ac[i];
-  }
-  *outMaxAc = maxAc;
+    .wave-panel {
+      background: #020408;
+      border: 1px solid #1e293b;
+      border-radius: 10px;
+      padding: 8px 10px 8px 6px;
+      margin-bottom: 12px;
+    }
+    .wave-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      margin-bottom: 6px;
+      padding-left: 4px;
+    }
+    .pleth-label { color: #22d3ee; font-weight: 700; letter-spacing: 0.5px; }
+    .wave-meta { color: #64748b; font-family: "Courier New", monospace; font-size: 11px; }
+    .wave-row { display: flex; align-items: flex-start; gap: 5px; }
+    .y-axis-title {
+      height: 128px;
+      writing-mode: vertical-rl;
+      text-align: center;
+      font-size: 11px;
+      color: #94a3b8;
+      letter-spacing: 1px;
+      user-select: none;
+      white-space: nowrap;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .y-ticks {
+      height: 128px;
+      min-width: 34px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 10px 0;
+      text-align: right;
+      font-family: "Courier New", monospace;
+      font-size: 10px;
+      color: #64748b;
+      user-select: none;
+    }
+    .canvas-wrap {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    canvas {
+      width: 100%;
+      height: 128px;
+      display: block;
+      background: #000000;
+      border-radius: 4px;
+      border-left: 1px solid #334155;
+      border-bottom: 1px solid #334155;
+    }
+    .x-ticks {
+      display: flex;
+      justify-content: space-between;
+      font-family: "Courier New", monospace;
+      font-size: 10px;
+      color: #64748b;
+      margin-top: 3px;
+      user-select: none;
+    }
+    .x-axis-title {
+      text-align: center;
+      font-size: 11px;
+      color: #94a3b8;
+      margin-top: 2px;
+      font-family: "Courier New", monospace;
+      letter-spacing: 0.5px;
+      user-select: none;
+    }
+    .pi-meter {
+      height: 128px;
+      width: 10px;
+      display: flex;
+      flex-direction: column-reverse;
+      gap: 3px;
+      padding: 2px 0;
+    }
+    .pi-seg {
+      flex: 1;
+      background: #1e293b;
+      border-radius: 2px;
+      transition: background 0.2s;
+    }
+    .pi-seg.on { background: #22d3ee; box-shadow: 0 0 6px rgba(34, 211, 238, 0.5); }
 
-  for (int i = 0; i < WAVE_LEN; i++) {
-    waveBuf[i] = (int)round(ac[i + 10]);
-  }
+    .controls { display: flex; flex-direction: column; gap: 8px; }
+    .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    button {
+      padding: 11px 8px;
+      font-size: 13px;
+      font-weight: 700;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      cursor: pointer;
+      color: #f8fafc;
+      background: #1e293b;
+      transition: 0.15s;
+    }
+    button:active { transform: scale(0.98); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-ble-connect { background: #1d4ed8; border-color: #60a5fa; width: 100%; font-size: 14px; }
+    .btn-ble-connected { background: #0f766e; border-color: #2dd4bf; width: 100%; font-size: 14px; }
+    .btn-main-stop { background: #991b1b; border-color: #ef4444; width: 100%; font-size: 14px; }
+    .btn-main-start { background: #065f46; border-color: #10b981; width: 100%; font-size: 14px; }
+    .btn-beat-std { background: #0f766e; border-color: #2dd4bf; }
+    .btn-beat-high { background: #0369a1; border-color: #38bdf8; }
+    .btn-alarm-on { background: #b45309; border-color: #f59e0b; }
+    .btn-export { background: #1d4ed8; border-color: #60a5fa; }
+    .footer-info {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: #64748b;
+      margin-top: 8px;
+      font-family: "Courier New", monospace;
+    }
+  </style>
+</head>
+<body>
+  <div class="monitor">
+    <div class="topbar">
+      <div class="title-group">
+        <div id="liveDot" class="dot dot-off"></div>
+        <div class="brand">ESP32-S3 PLUS</div>
+      </div>
+      <div class="top-right">
+        <span id="battTag" class="batt-tag">🔋 --% (--V)</span>
+        <div id="clock" class="clock">--:--:--</div>
+      </div>
+    </div>
 
-  if (maxAc < 40.0f) {
-    *outSqi = 0;
-    return 0;
-  }
+    <div id="statusBar" class="status-bar">
+      <span id="statusText">尚未連線 · 請點擊下方「連接藍牙」</span>
+      <span id="sqiTag" class="sqi-tag">BLE OFF</span>
+    </div>
 
-  float threshold = maxAc * 0.30f;
-  int peaks[15];
-  int peakCount = 0;
+    <div class="vitals">
+      <div class="vital-card">
+        <div class="vital-head hr-color">
+          <span>HR <span style="font-weight:400;opacity:0.75;">(bpm)</span></span>
+          <span id="heartIcon" class="heart-icon">♥</span>
+        </div>
+        <div class="vital-body">
+          <div class="limits">120<br>50</div>
+          <div id="hr" class="big-num hr-color">--</div>
+        </div>
+      </div>
 
-  for (int i = 9; i < len - 9; i++) {
-    if (ac[i] > threshold && ac[i] > ac[i - 1] && ac[i] >= ac[i + 1]) {
-      if (peakCount == 0) {
-        peaks[peakCount++] = i;
-      } else {
-        int lastIdx = peaks[peakCount - 1];
-        if (i - lastIdx < 10) {
-          if (ac[i] > ac[lastIdx]) peaks[peakCount - 1] = i;
-        } else if (peakCount < 15) {
-          peaks[peakCount++] = i;
+      <div class="vital-card">
+        <div class="vital-head spo2-color">
+          <span>SpO₂ <span style="font-weight:400;opacity:0.75;">(%)</span></span>
+          <span style="font-size:11px;opacity:0.75;">PLETH</span>
+        </div>
+        <div class="vital-body">
+          <div class="limits">100<br>94</div>
+          <div id="spo2" class="big-num spo2-color">--</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="wave-panel">
+      <div class="wave-header">
+        <span class="pleth-label">Pleth · 光電容積脈搏波</span>
+        <span class="wave-meta">25Hz · BLE</span>
+      </div>
+      <div class="wave-row">
+        <div class="y-axis-title">相對振幅 (a.u.)</div>
+        <div class="y-ticks">
+          <span id="yMax">+150</span>
+          <span>0</span>
+          <span id="yMin">-150</span>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="ppgCanvas" width="480" height="128"></canvas>
+          <div class="x-ticks">
+            <span>0</span><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span>
+          </div>
+          <div class="x-axis-title">時間 (s)</div>
+        </div>
+        <div class="pi-meter" title="訊號強度">
+          <div class="pi-seg" id="seg1"></div>
+          <div class="pi-seg" id="seg2"></div>
+          <div class="pi-seg" id="seg3"></div>
+          <div class="pi-seg" id="seg4"></div>
+          <div class="pi-seg" id="seg5"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="controls">
+      <button id="bleBtn" class="btn-ble-connect" onclick="toggleBleConnection()">🔗 連接藍牙 (ESP32_SpO2_Monitor)</button>
+      <button id="toggleBtn" class="btn-main-stop" onclick="toggleSensor()" disabled>暫停量測（關閉紅光）</button>
+      <div class="btn-row">
+        <button id="beatBtn" onclick="cycleBeatSound()">心跳音：關</button>
+        <button id="soundBtn" onclick="toggleSound()">警示音：關</button>
+      </div>
+      <div class="btn-row">
+        <button class="btn-export" onclick="exportCSV()">匯出 CSV 數據</button>
+        <button onclick="clearLogs()">清除紀錄</button>
+      </div>
+    </div>
+
+    <div class="footer-info">
+      <span id="logInfo">LOG: 0 筆</span>
+      <span id="bleInfo">BLE: 未連線</span>
+    </div>
+  </div>
+
+  <script>
+    // ====== BLE UUID 設定（與 ESP32 一致） ======
+    const SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+    const CHAR_UUID_RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+    const CHAR_UUID_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+
+    let bleDevice = null;
+    let rxChar = null;
+    let txChar = null;
+    let rxBuffer = '';
+    const textDecoder = new TextDecoder('utf-8');
+    const textEncoder = new TextEncoder();
+
+    let soundEnabled = false;
+    let beatMode = 0; // 0=關, 1=標準, 2=高頻
+    let audioCtx = null;
+    let logs = [];
+    let lastSeq = -1;
+    let lastAlarmMs = 0;
+    let lastBeatSoundMs = 0;
+    let lastAxisUpdateMs = 0;
+    let latestData = { measuring: false, finger: false, hr: 0, spo2: 0, sqi: 0 };
+
+    // ====== 樣條插值 + 防斷層掃描引擎 ======
+    const canvas = document.getElementById('ppgCanvas');
+    const ctx = canvas.getContext('2d');
+    const yMaxEl = document.getElementById('yMax');
+    const yMinEl = document.getElementById('yMin');
+    let playBuf = [];
+    let samplePhase = 0;
+    let sweepX = 0;
+    let lastY = canvas.height / 2;
+    let smoothScale = 150;
+    let lastFrameMs = performance.now();
+    let prevRawTail = 0;
+
+    function drawGridAtColumn(xStart, width) {
+      if (width <= 0) return;
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(xStart, 0, width, canvas.height);
+
+      ctx.lineWidth = 1;
+      for (let y = 32; y < canvas.height; y += 32) {
+        ctx.strokeStyle = (y === 64) ? '#1e293b' : '#0f172a';
+        ctx.beginPath();
+        ctx.moveTo(xStart, y);
+        ctx.lineTo(xStart + width, y);
+        ctx.stroke();
+      }
+
+      ctx.strokeStyle = '#0f172a';
+      for (let gx = 80; gx < canvas.width; gx += 80) {
+        if (gx >= xStart - 1 && gx <= xStart + width + 1) {
+          ctx.beginPath();
+          ctx.moveTo(gx, 0);
+          ctx.lineTo(gx, canvas.height);
+          ctx.stroke();
         }
       }
     }
-  }
 
-  if (peakCount < 2) {
-    *outSqi = 1;
-    return 0;
-  }
+    drawGridAtColumn(0, canvas.width);
 
-  float sumDiff = 0;
-  int validIntervals = 0;
-  for (int i = 1; i < peakCount; i++) {
-    int diff = peaks[i] - peaks[i - 1];
-    if (diff >= 10 && diff <= 33) {
-      sumDiff += diff;
-      validIntervals++;
-    }
-  }
-
-  if (validIntervals == 0) {
-    *outSqi = 1;
-    return 0;
-  }
-
-  *outSqi = (maxAc >= 80.0f && validIntervals >= 2) ? 2 : 1;
-  return 1500.0f / (sumDiff / validIntervals);
-}
-
-void resetFilters() {
-  sampleIdx = 0;
-  emaHR = 0;
-  emaSpO2 = 0;
-  displayHR = 0;
-  displaySpO2 = 0;
-  signalQuality = 0;
-  for (int i = 0; i < WAVE_LEN; i++) waveBuf[i] = 0;
-}
-
-// ====== 4. 初始化 ======
-void setup() {
-  Serial.begin(115200);
-  delay(1000);
-
-  analogReadResolution(12);
-  updateBatteryStatus();
-
-  Wire.begin();
-  if (!particleSensor.begin(Wire, I2C_SPEED_STANDARD)) {
-    Serial.println("找不到 MAX30102！請檢查 3V3 / GND / D4(SDA) / D5(SCL) 接線。");
-    while (1) delay(100);
-  }
-
-  byte ledBrightness = 40;
-  byte sampleAverage = 4;
-  byte ledMode = 2;
-  int sampleRate = 100;
-  int pulseWidth = 411;
-  int adcRange = 4096;
-  particleSensor.setup(ledBrightness, sampleAverage, ledMode, sampleRate, pulseWidth, adcRange);
-
-  // 啟動 BLE 廣播
-  BLEDevice::init(BLE_DEVICE_NAME);
-  pServer = BLEDevice::createServer();
-  pServer->setCallbacks(new ServerCallbacks());
-
-  BLEService* pService = pServer->createService(SERVICE_UUID);
-
-  pTxChar = pService->createCharacteristic(
-    CHAR_UUID_TX,
-    BLECharacteristic::PROPERTY_NOTIFY
-  );
-  pTxChar->addDescriptor(new BLE2902());
-
-  BLECharacteristic* pRxChar = pService->createCharacteristic(
-    CHAR_UUID_RX,
-    BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
-  );
-  pRxChar->setCallbacks(new RxCallbacks());
-
-  pService->start();
-
-  BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
-  pAdvertising->addServiceUUID(SERVICE_UUID);
-  pAdvertising->setScanResponse(true);
-  pAdvertising->setMinPreferred(0x06);
-  BLEDevice::startAdvertising();
-
-  Serial.println("\n=== BLE 廣播已啟動 ===");
-  Serial.print("裝置名稱：");
-  Serial.println(BLE_DEVICE_NAME);
-}
-
-// ====== 5. 主迴圈 ======
-void loop() {
-  // 處理斷線後自動重新廣播
-  if (!deviceConnected && oldDeviceConnected) {
-    delay(300);
-    pServer->startAdvertising();
-    Serial.println(">>> 重新開啟 BLE 廣播");
-    oldDeviceConnected = false;
-  }
-  if (deviceConnected && !oldDeviceConnected) {
-    oldDeviceConnected = true;
-    delay(200);
-    sendBleJson(false); // 剛連線時立刻回報一次目前狀態與電量
-  }
-
-  // 處理來自網頁的暫停／開始指令
-  if (toggleRequested) {
-    toggleRequested = false;
-    isMeasuring = !isMeasuring;
-    resetFilters();
-    if (isMeasuring) {
-      particleSensor.wakeUp();
-      Serial.println(">>> BLE 指令：開始量測");
-    } else {
-      particleSensor.shutDown();
-      fingerDetected = false;
-      Serial.println(">>> BLE 指令：暫停量測");
-    }
-    sendBleJson(false);
-  }
-
-  // 每 3 秒更新一次電池電量
-  if (millis() - lastBattReadMs >= BATT_INTERVAL_MS) {
-    lastBattReadMs = millis();
-    updateBatteryStatus();
-  }
-
-  // 暫停量測或未放手指時，每秒推送一次狀態與電量給網頁
-  if (!isMeasuring) {
-    if (deviceConnected && millis() - lastIdlePushMs >= 1000) {
-      lastIdlePushMs = millis();
-      sendBleJson(false);
-    }
-    delay(30);
-    return;
-  }
-
-  particleSensor.check();
-
-  while (particleSensor.available()) {
-    uint32_t red = particleSensor.getRed();
-    uint32_t ir  = particleSensor.getIR();
-    particleSensor.nextSample();
-
-    if (ir < 50000) {
-      if (fingerDetected) {
-        fingerDetected = false;
-        resetFilters();
-        sendBleJson(false);
-      }
-      continue;
-    }
-
-    fingerDetected = true;
-    redBuffer[sampleIdx] = red;
-    irBuffer[sampleIdx]  = ir;
-    sampleIdx++;
-
-    if (sampleIdx >= BUFFER_LEN) {
-      float maxAc = 0;
-      int sqi = 0;
-      float bpm = calcHeartRate25Hz(irBuffer, BUFFER_LEN, &maxAc, &sqi);
-      signalQuality = sqi;
-
-      if (sqi > 0 && bpm >= 45.0f && bpm <= 150.0f) {
-        if (emaHR == 0) {
-          emaHR = bpm;
-        } else if (fabsf(bpm - emaHR) <= 25.0f) {
-          emaHR = (emaHR * 0.70f) + (bpm * 0.30f);
-        }
-        displayHR = (int)round(emaHR);
-      }
-
-      maxim_heart_rate_and_oxygen_saturation(
-        irBuffer, BUFFER_LEN, redBuffer,
-        &spo2, &validSPO2, &dummyHR, &validDummyHR
+    function catmullRom(p0, p1, p2, p3, t) {
+      const t2 = t * t;
+      const t3 = t2 * t;
+      return 0.5 * (
+        (2 * p1) +
+        (-p0 + p2) * t +
+        (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+        (-p0 + 3 * p1 - 3 * p2 + p3) * t3
       );
-      if (sqi > 0 && validSPO2 && spo2 >= 85 && spo2 <= 100) {
-        if (emaSpO2 == 0) {
-          emaSpO2 = spo2;
-        } else {
-          emaSpO2 = (emaSpO2 * 0.75f) + (spo2 * 0.25f);
-        }
-        displaySpO2 = (int)round(emaSpO2);
-      }
-
-      dataSeq++;
-      sendBleJson(true);
-
-      Serial.printf("IR: %lu | AC: %.0f | SQI: %d | HR: %d BPM | SpO2: %d %% | BATT: %.2fV (%d%%)\n",
-                    (unsigned long)ir, maxAc, signalQuality, displayHR, displaySpO2, battVoltage, battPercent);
-
-      for (int i = 25; i < BUFFER_LEN; i++) {
-        redBuffer[i - 25] = redBuffer[i];
-        irBuffer[i - 25]  = irBuffer[i];
-      }
-      sampleIdx = 75;
     }
-  }
 
-  // 未放手指時也每秒更新一次電量與狀態給網頁
-  if (!fingerDetected && deviceConnected && millis() - lastIdlePushMs >= 1000) {
-    lastIdlePushMs = millis();
-    sendBleJson(false);
-  }
-}
+    function triggerSyncBeat() {
+      const hrEl = document.getElementById('hr');
+      const heartEl = document.getElementById('heartIcon');
+      hrEl.style.transform = 'scale(1.06)';
+      heartEl.style.transform = 'scale(1.4)';
+      setTimeout(() => {
+        hrEl.style.transform = 'scale(1)';
+        heartEl.style.transform = 'scale(1)';
+      }, 95);
+
+      if (beatMode > 0) {
+        playBeatByMode(latestData.spo2);
+      }
+    }
+
+    function renderLoop(nowMs) {
+      const dt = Math.min(50, Math.max(4, nowMs - lastFrameMs));
+      lastFrameMs = nowMs;
+
+      const h = canvas.height;
+      const w = canvas.width;
+      const active = latestData.measuring && latestData.finger;
+
+      let val = 0;
+      let isPeakGlow = false;
+
+      if (active && playBuf.length >= 4) {
+        let rateHz = 25.0;
+        if (playBuf.length < 18) rateHz = 21.5;
+        else if (playBuf.length < 23) rateHz = 23.5;
+        else if (playBuf.length > 38) rateHz = 29.0;
+        else if (playBuf.length > 30) rateHz = 26.5;
+
+        samplePhase += (dt / 1000) * rateHz;
+
+        while (samplePhase >= 1.0 && playBuf.length >= 4) {
+          samplePhase -= 1.0;
+          const s0 = playBuf[0];
+          const s1 = playBuf[1];
+          const s2 = playBuf[2];
+          playBuf.shift();
+
+          const abs1 = Math.abs(s1);
+          if (abs1 > smoothScale) {
+            smoothScale = smoothScale * 0.85 + abs1 * 0.15;
+          } else {
+            smoothScale = Math.max(100, smoothScale * 0.996);
+          }
+
+          if (latestData.hr >= 40 && s1 > s0 && s1 >= s2 && s1 > smoothScale * 0.32) {
+            if (nowMs - lastBeatSoundMs > 380) {
+              lastBeatSoundMs = nowMs;
+              isPeakGlow = true;
+              triggerSyncBeat();
+            }
+          }
+        }
+
+        if (playBuf.length >= 4) {
+          val = catmullRom(playBuf[0], playBuf[1], playBuf[2], playBuf[3], samplePhase);
+        } else {
+          val = playBuf[0] || 0;
+        }
+
+        if (latestData.sqi === 0) val *= 0.35;
+      } else {
+        val = 0;
+      }
+
+      if (nowMs - lastAxisUpdateMs > 300) {
+        lastAxisUpdateMs = nowMs;
+        const sc = Math.round(smoothScale);
+        yMaxEl.textContent = '+' + sc;
+        yMinEl.textContent = '-' + sc;
+      }
+
+      const norm = active ? Math.max(-1, Math.min(1, val / smoothScale)) : 0;
+      const y = (h / 2) - norm * (h * 0.38);
+
+      const dx = (dt / 1000) * 80;
+      const nextX = sweepX + dx;
+      const wipeW = 20;
+
+      if (nextX + wipeW <= w) {
+        drawGridAtColumn(nextX, wipeW);
+      } else {
+        drawGridAtColumn(nextX, w - nextX);
+        drawGridAtColumn(0, (nextX + wipeW) - w);
+      }
+
+      if (nextX < w) {
+        ctx.strokeStyle = active ? '#22d3ee' : '#334155';
+        ctx.lineWidth = 2.4;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(sweepX, lastY);
+        ctx.lineTo(nextX, y);
+        ctx.stroke();
+
+        ctx.fillStyle = active ? (isPeakGlow ? '#ffffff' : '#a5f3fc') : '#64748b';
+        ctx.beginPath();
+        ctx.arc(nextX, y, isPeakGlow ? 3.8 : 2.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        sweepX = nextX;
+      } else {
+        sweepX = 0;
+      }
+      lastY = y;
+
+      requestAnimationFrame(renderLoop);
+    }
+
+    requestAnimationFrame(renderLoop);
+
+    function updateClock() {
+      document.getElementById('clock').textContent = new Date().toTimeString().split(' ')[0];
+    }
+    setInterval(updateClock, 1000);
+    updateClock();
+
+    function ensureAudioCtx() {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextClass) {
+        alert('此瀏覽器不支援網頁音效');
+        return false;
+      }
+      if (!audioCtx) audioCtx = new AudioContextClass();
+      return true;
+    }
+
+    function playMonitorTone(freq, durationMs, type = 'sine', volume = 0.92) {
+      if (!audioCtx) return;
+      const play = () => {
+        const now = audioCtx.currentTime;
+        const dur = durationMs / 1000;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, now);
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(volume, now + 0.005);
+        gain.gain.setValueAtTime(volume, now + Math.max(0.01, dur - 0.012));
+        gain.gain.linearRampToValueAtTime(0.001, now + dur);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(now);
+        osc.stop(now + dur + 0.01);
+      };
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().then(play).catch(() => {});
+      } else {
+        play();
+      }
+    }
+
+    function playBeatByMode(spo2Val) {
+      const s = (spo2Val >= 80 && spo2Val <= 100) ? spo2Val : 98;
+      if (beatMode === 1) {
+        const freq = 690 + (s - 80) * 18;
+        playMonitorTone(freq, 110, 'sine', 0.95);
+      } else if (beatMode === 2) {
+        const freq = 1350 + (s - 80) * 25;
+        playMonitorTone(freq, 100, 'sine', 0.88);
+      }
+    }
+
+    function cycleBeatSound() {
+      if (!ensureAudioCtx()) return;
+      beatMode = (beatMode + 1) % 3;
+      const btn = document.getElementById('beatBtn');
+
+      if (beatMode === 1) {
+        btn.textContent = '心跳音：標準';
+        btn.className = 'btn-beat-std';
+        playBeatByMode(latestData.spo2 || 98);
+      } else if (beatMode === 2) {
+        btn.textContent = '心跳音：高頻';
+        btn.className = 'btn-beat-high';
+        playBeatByMode(latestData.spo2 || 98);
+      } else {
+        btn.textContent = '心跳音：關';
+        btn.className = '';
+      }
+    }
+
+    function toggleSound() {
+      if (!ensureAudioCtx()) return;
+      soundEnabled = !soundEnabled;
+      const btn = document.getElementById('soundBtn');
+      if (soundEnabled) {
+        btn.textContent = '警示音：開';
+        btn.className = 'btn-alarm-on';
+        playMonitorTone(1560, 150, 'triangle', 0.95);
+      } else {
+        btn.textContent = '警示音：關';
+        btn.className = '';
+      }
+    }
+
+    function updatePiMeter(level) {
+      for (let i = 1; i <= 5; i++) {
+        const el = document.getElementById('seg' + i);
+        el.className = (i <= level) ? 'pi-seg on' : 'pi-seg';
+      }
+    }
+
+    function appendSmoothedChunk(chunk) {
+      for (let i = 0; i < chunk.length; i++) {
+        const prev = (i === 0) ? prevRawTail : chunk[i - 1];
+        const curr = chunk[i];
+        const next = (i === chunk.length - 1) ? curr : chunk[i + 1];
+        const smoothed = 0.25 * prev + 0.5 * curr + 0.25 * next;
+        playBuf.push(smoothed);
+      }
+      prevRawTail = chunk[chunk.length - 1];
+      if (playBuf.length > 60) {
+        playBuf = playBuf.slice(-30);
+      }
+    }
+
+    // ====== Web Bluetooth 連線與資料接收 ======
+    async function toggleBleConnection() {
+      if (!navigator.bluetooth) {
+        alert('此瀏覽器不支援 Web Bluetooth！\n電腦/Android 請用 Chrome 或 Edge；iPhone 請使用 Bluefy 瀏覽器開啟此網頁。');
+        return;
+      }
+
+      if (bleDevice && bleDevice.gatt.connected) {
+        bleDevice.gatt.disconnect();
+        return;
+      }
+
+      const bleBtn = document.getElementById('bleBtn');
+      try {
+        bleBtn.textContent = '🔍 搜尋藍牙裝置中...';
+        bleDevice = await navigator.bluetooth.requestDevice({
+          filters: [{ name: 'ESP32_SpO2_Monitor' }],
+          optionalServices: [SERVICE_UUID]
+        });
+
+        bleDevice.addEventListener('gattserverdisconnected', onDisconnected);
+
+        bleBtn.textContent = '⏳ 建立連線中...';
+        const server = await bleDevice.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+
+        txChar = await service.getCharacteristic(CHAR_UUID_TX);
+        rxChar = await service.getCharacteristic(CHAR_UUID_RX);
+
+        rxBuffer = '';
+        await txChar.startNotifications();
+        txChar.addEventListener('characteristicvaluechanged', onBleData);
+
+        bleBtn.textContent = '✅ 已連線（點擊斷開）';
+        bleBtn.className = 'btn-ble-connected';
+        document.getElementById('toggleBtn').disabled = false;
+        document.getElementById('bleInfo').textContent = 'BLE: 已連線';
+        document.getElementById('statusText').textContent = '藍牙已連線，等待資料...';
+      } catch (err) {
+        console.log('BLE 連線取消或失敗:', err);
+        onDisconnected();
+      }
+    }
+
+    function onDisconnected() {
+      const bleBtn = document.getElementById('bleBtn');
+      bleBtn.textContent = '🔗 連接藍牙 (ESP32_SpO2_Monitor)';
+      bleBtn.className = 'btn-ble-connect';
+      document.getElementById('toggleBtn').disabled = true;
+      document.getElementById('bleInfo').textContent = 'BLE: 未連線';
+      document.getElementById('statusBar').className = 'status-bar';
+      document.getElementById('statusText').textContent = '藍牙已斷開 · 請點擊上方按鈕重新連線';
+      document.getElementById('sqiTag').textContent = 'BLE OFF';
+      document.getElementById('sqiTag').className = 'sqi-tag';
+      document.getElementById('liveDot').className = 'dot dot-off';
+      document.getElementById('hr').textContent = '--';
+      document.getElementById('spo2').textContent = '--';
+      latestData = { measuring: false, finger: false, hr: 0, spo2: 0, sqi: 0 };
+      playBuf = [];
+      lastSeq = -1;
+      rxBuffer = '';
+      updatePiMeter(0);
+    }
+
+    function onBleData(event) {
+      rxBuffer += textDecoder.decode(event.target.value, { stream: true });
+      let newlineIdx;
+      while ((newlineIdx = rxBuffer.indexOf('\n')) !== -1) {
+        const line = rxBuffer.slice(0, newlineIdx).trim();
+        rxBuffer = rxBuffer.slice(newlineIdx + 1);
+        if (line.startsWith('{') && line.endsWith('}')) {
+          try {
+            handleIncomingData(JSON.parse(line));
+          } catch (e) {
+            console.warn('JSON 解析略過:', e);
+          }
+        }
+      }
+      if (rxBuffer.length > 2048) rxBuffer = '';
+    }
+
+    function handleIncomingData(d) {
+      latestData = d;
+      const statusBar = document.getElementById('statusBar');
+      const statusText = document.getElementById('statusText');
+      const sqiTag = document.getElementById('sqiTag');
+      const liveDot = document.getElementById('liveDot');
+      const btn = document.getElementById('toggleBtn');
+
+      if (typeof d.battPct === 'number') {
+        const battEl = document.getElementById('battTag');
+        battEl.textContent = `🔋 ${d.battPct}% (${d.battV.toFixed(2)}V)`;
+        if (d.battPct <= 20) battEl.className = 'batt-tag batt-low';
+        else if (d.battPct <= 50) battEl.className = 'batt-tag batt-mid';
+        else battEl.className = 'batt-tag batt-ok';
+      }
+
+      if (!d.measuring) {
+        statusBar.className = 'status-bar';
+        statusText.textContent = '已暫停監測（感測器休眠省電中）';
+        sqiTag.textContent = 'STANDBY';
+        sqiTag.className = 'sqi-tag';
+        liveDot.className = 'dot dot-off';
+        document.getElementById('hr').textContent = '--';
+        document.getElementById('spo2').textContent = '--';
+        btn.textContent = '開始量測（開啟紅光）';
+        btn.className = 'btn-main-start';
+        playBuf = [];
+        lastSeq = -1;
+        updatePiMeter(0);
+        return;
+      }
+
+      btn.textContent = '暫停量測（關閉紅光）';
+      btn.className = 'btn-main-stop';
+
+      if (!d.finger) {
+        statusBar.className = 'status-bar';
+        statusText.textContent = 'SENSOR OFF · 請將手指輕貼感測器';
+        sqiTag.textContent = 'NO FINGER';
+        sqiTag.className = 'sqi-tag';
+        liveDot.className = 'dot dot-off';
+        document.getElementById('hr').textContent = '--';
+        document.getElementById('spo2').textContent = '--';
+        playBuf = [];
+        lastSeq = -1;
+        updatePiMeter(0);
+        return;
+      }
+
+      if (d.seq !== lastSeq && d.wave && d.wave.length > 0) {
+        lastSeq = d.seq;
+        appendSmoothedChunk(d.wave);
+      }
+
+      let sqiLabel = '擷取中';
+      if (d.sqi === 2) {
+        sqiTag.textContent = 'SQI: 良好';
+        sqiTag.className = 'sqi-tag sqi-good';
+        sqiLabel = '良好';
+        updatePiMeter(5);
+      } else if (d.sqi === 1) {
+        sqiTag.textContent = 'SQI: 微弱';
+        sqiTag.className = 'sqi-tag sqi-weak';
+        sqiLabel = '微弱';
+        updatePiMeter(2);
+      } else {
+        sqiTag.textContent = 'SQI: 偵測中';
+        sqiTag.className = 'sqi-tag';
+        updatePiMeter(1);
+      }
+
+      if (d.hr === 0 && d.spo2 === 0) {
+        statusBar.className = 'status-bar';
+        statusText.textContent = '訊號穩定中，請保持手指靜止...';
+        liveDot.className = 'dot';
+      } else {
+        document.getElementById('hr').textContent = d.hr > 0 ? d.hr : '--';
+        document.getElementById('spo2').textContent = d.spo2 > 0 ? d.spo2 : '--';
+
+        const isAlert = (d.spo2 > 0 && d.spo2 < 94) || (d.hr > 0 && (d.hr > 120 || d.hr < 50));
+        if (isAlert) {
+          statusBar.className = 'status-bar alarm-active';
+          statusText.textContent = '⚠️ ALARM · 偵測到生理數值異常！';
+          liveDot.className = 'dot dot-alert';
+          const nowMs = performance.now();
+          if (soundEnabled && nowMs - lastAlarmMs > 1200) {
+            lastAlarmMs = nowMs;
+            playMonitorTone(1560, 140, 'triangle', 0.95);
+            setTimeout(() => playMonitorTone(1560, 140, 'triangle', 0.95), 210);
+          }
+        } else {
+          statusBar.className = 'status-bar';
+          statusText.textContent = 'MONITORING · 即時生理監測中';
+          liveDot.className = 'dot';
+        }
+
+        if (logs.length === 0 || logs[logs.length - 1].seq !== d.seq) {
+          const ts = new Date().toTimeString().split(' ')[0];
+          logs.push({ seq: d.seq, time: ts, hr: d.hr, spo2: d.spo2, sqi: sqiLabel });
+          document.getElementById('logInfo').textContent = 'LOG: ' + logs.length + ' 筆';
+        }
+      }
+    }
+
+    async function toggleSensor() {
+      if (!rxChar || !bleDevice || !bleDevice.gatt.connected) return;
+      try {
+        await rxChar.writeValue(textEncoder.encode('T'));
+      } catch (e) {
+        console.warn('送出切換指令失敗:', e);
+      }
+    }
+
+    function exportCSV() {
+      if (logs.length === 0) {
+        alert('目前還沒有記錄到有效數據喔！請先放上手指量測幾秒。');
+        return;
+      }
+      let csv = '\uFEFF時間,心率(BPM),血氧(%),訊號品質\n';
+      logs.forEach(r => { csv += `${r.time},${r.hr},${r.spo2},${r.sqi}\n`; });
+
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.style.display = 'none';
+      a.href = url;
+      a.download = 'ESP32_PPG_Data.csv';
+      document.body.appendChild(a);
+      a.click();
+
+      setTimeout(() => {
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      }, 3000);
+    }
+
+    function clearLogs() {
+      logs = [];
+      document.getElementById('logInfo').textContent = 'LOG: 0 筆';
+    }
+  </script>
+</body>
+</html>
