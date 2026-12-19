@@ -324,7 +324,7 @@
       </div>
       <div class="top-right">
         <span id="battTag" class="batt-tag">🔋 --% (--V)</span>
-        <div id="clock" class="clock">--:--:--</div>
+        <div id="clock" class="clock" title="網路對時同步中...">--:--:--</div>
       </div>
     </div>
 
@@ -449,7 +449,40 @@
     let beatMode = 0;
     let tgEnabled = false;
     let lastTgAlertMs = 0;
-    const TG_COOLDOWN_MS = 30000; // 30 秒冷卻避免洗版
+    const TG_COOLDOWN_MS = 30000;
+
+    // ====== 網路標準時間校正 ======
+    let timeOffsetMs = 0;
+
+    function getSyncedNow() {
+      return new Date(Date.now() + timeOffsetMs);
+    }
+
+    async function syncNetworkTime() {
+      try {
+        const t0 = Date.now();
+        const res = await fetch(window.location.pathname + '?_ts=' + t0, {
+          method: 'HEAD',
+          cache: 'no-store'
+        });
+        const t1 = Date.now();
+        const dateHeader = res.headers.get('Date');
+        if (dateHeader) {
+          const serverMs = new Date(dateHeader).getTime();
+          if (!isNaN(serverMs)) {
+            const halfRtt = (t1 - t0) / 2;
+            timeOffsetMs = (serverMs + halfRtt) - t1;
+            const diffSec = (timeOffsetMs / 1000).toFixed(1);
+            document.getElementById('clock').title = `已與網路對時（誤差補償 ${diffSec}s）`;
+          }
+        }
+      } catch (e) {
+        console.warn('網路對時略過，改用本機時間:', e);
+      }
+    }
+
+    syncNetworkTime();
+    setInterval(syncNetworkTime, 300000); // 每 5 分鐘重新對時一次
 
     let audioCtx = null;
     let logs = [];
@@ -628,9 +661,9 @@
 
     requestAnimationFrame(renderLoop);
 
-    // 每 200ms 刷新一次系統時間，消除不同時間開啟網頁造成的秒數相位差
+    // 使用網路校正後的時間，每 200ms 刷新一次
     function updateClock() {
-      document.getElementById('clock').textContent = new Date().toTimeString().split(' ')[0];
+      document.getElementById('clock').textContent = getSyncedNow().toTimeString().split(' ')[0];
     }
     setInterval(updateClock, 200);
     updateClock();
@@ -774,7 +807,7 @@
 
     function testTelegramAlert() {
       saveTgConfig();
-      const ts = new Date().toLocaleString('zh-TW');
+      const ts = getSyncedNow().toLocaleString('zh-TW');
       sendTelegramMessage(`🧪 [ESP32-S3 PLUS 測試通知]\n連線正常！\n時間：${ts}`, true);
     }
 
@@ -974,10 +1007,9 @@
             setTimeout(() => playMonitorTone(1560, 140, 'triangle', 0.95), 210);
           }
 
-          // 觸發 Telegram 異常推播（30 秒冷卻）
           if (tgEnabled && (nowMs - lastTgAlertMs > TG_COOLDOWN_MS || lastTgAlertMs === 0)) {
             lastTgAlertMs = nowMs;
-            const ts = new Date().toLocaleTimeString('zh-TW', { hour12: false });
+            const ts = getSyncedNow().toLocaleTimeString('zh-TW', { hour12: false });
             const msg = `⚠️ [ESP32-S3 PLUS 生理異常警報]\n時間：${ts}\n心率 (HR)：${d.hr} bpm\n血氧 (SpO₂)：${d.spo2} %\n電量：${d.battPct}%`;
             sendTelegramMessage(msg, false);
           }
@@ -988,7 +1020,7 @@
         }
 
         if (logs.length === 0 || logs[logs.length - 1].seq !== d.seq) {
-          const ts = new Date().toTimeString().split(' ')[0];
+          const ts = getSyncedNow().toTimeString().split(' ')[0];
           logs.push({ seq: d.seq, time: ts, hr: d.hr, spo2: d.spo2, sqi: sqiLabel });
           document.getElementById('logInfo').textContent = 'LOG: ' + logs.length + ' 筆';
         }
@@ -1004,7 +1036,6 @@
       }
     }
 
-    // 相容電腦、Android 與 iOS Bluefy 的三層匯出機制
     async function exportCSV() {
       if (logs.length === 0) {
         alert('目前還沒有記錄到有效數據喔！請先放上手指量測幾秒。');
@@ -1015,7 +1046,6 @@
 
       const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
 
-      // 1. iOS / Bluefy 優先嘗試原生分享檔案
       if (isIOS && navigator.share && navigator.canShare) {
         try {
           const file = new File([csv], 'ESP32_PPG_Data.csv', { type: 'text/csv;charset=utf-8' });
@@ -1024,18 +1054,16 @@
             return;
           }
         } catch (err) {
-          if (err.name === 'AbortError') return; // 使用者自行取消分享
+          if (err.name === 'AbortError') return;
         }
       }
 
-      // 2. 若為 iOS / Bluefy 且不支援原生分享，直接彈出複製視窗
       if (isIOS) {
         document.getElementById('csvTextarea').value = csv.replace('\uFEFF', '');
         document.getElementById('csvModal').classList.add('open');
         return;
       }
 
-      // 3. 電腦與 Android 維持標準檔案下載
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
