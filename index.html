@@ -1,0 +1,387 @@
+#include <Wire.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include "MAX30105.h"
+#include "spo2_algorithm.h"
+
+// ====== 1. BLE 裝置名稱與 UUID（須與網頁端完全一致） ======
+#define BLE_DEVICE_NAME   "ESP32_SpO2_Monitor"
+#define SERVICE_UUID      "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+#define CHAR_UUID_RX      "6e400002-b5a3-f393-e0a9-e50e24dcca9e" // 網頁 -> ESP32 指令
+#define CHAR_UUID_TX      "6e400003-b5a3-f393-e0a9-e50e24dcca9e" // ESP32 -> 網頁 數據
+
+// 電量分壓設定
+const int BATT_PIN = A0;              // XIAO ESP32-S3 的 D0 (A0) 腳位
+const float BATT_CALIBRATION = 2.00;  // 兩顆 10kΩ 對半折壓倍率
+const float BATT_MIN_V = 3.30;        // 0% 沒電電壓
+const float BATT_MAX_V = 4.20;        // 100% 滿電電壓
+
+MAX30105 particleSensor;
+
+BLEServer* pServer = nullptr;
+BLECharacteristic* pTxChar = nullptr;
+bool deviceConnected = false;
+bool oldDeviceConnected = false;
+volatile bool toggleRequested = false;
+
+// 25Hz 緩衝區（100 筆 = 4 秒，之後每 1 秒滑動更新 25 筆）
+const int32_t BUFFER_LEN = 100;
+uint32_t irBuffer[BUFFER_LEN];
+uint32_t redBuffer[BUFFER_LEN];
+int sampleIdx = 0;
+
+// 去基線 PPG 波形（80 筆，每次 BLE 傳送最新 25 筆 = 1 秒）
+const int WAVE_LEN = 80;
+int waveBuf[WAVE_LEN] = {0};
+uint32_t dataSeq = 0;
+
+// 平滑濾波數值（EMA）
+float emaHR = 0;
+float emaSpO2 = 0;
+
+// 顯示數值與系統狀態
+int32_t spo2 = 0, dummyHR = 0;
+int8_t validSPO2 = 0, validDummyHR = 0;
+int displayHR = 0, displaySpO2 = 0;
+int signalQuality = 0;       // 0=過弱/未貼合, 1=微弱, 2=良好
+bool isMeasuring = true;
+bool fingerDetected = false;
+
+// 電量與無手指狀態推送計時
+float battVoltage = 0.0;
+int battPercent = 0;
+unsigned long lastBattReadMs = 0;
+unsigned long lastIdlePushMs = 0;
+const unsigned long BATT_INTERVAL_MS = 3000;
+
+void updateBatteryStatus() {
+  uint32_t sumMv = 0;
+  const int samples = 16;
+  for (int i = 0; i < samples; i++) {
+    sumMv += analogReadMilliVolts(BATT_PIN);
+  }
+  float rawVolt = ((sumMv / (float)samples) / 1000.0f) * BATT_CALIBRATION;
+
+  if (battVoltage == 0.0f) {
+    battVoltage = rawVolt;
+  } else {
+    battVoltage = battVoltage * 0.7f + rawVolt * 0.3f;
+  }
+
+  int pct = (int)round((battVoltage - BATT_MIN_V) / (BATT_MAX_V - BATT_MIN_V) * 100.0f);
+  battPercent = constrain(pct, 0, 100);
+}
+
+// ====== 2. BLE 回呼函式 ======
+class ServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer* server) override {
+    deviceConnected = true;
+    Serial.println(">>> BLE 已連線");
+  }
+  void onDisconnect(BLEServer* server) override {
+    deviceConnected = false;
+    Serial.println(">>> BLE 已斷線");
+  }
+};
+
+class RxCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* pChar) override {
+    String cmd = String(pChar->getValue().c_str());
+    cmd.trim();
+    if (cmd == "T") {
+      toggleRequested = true;
+    }
+  }
+};
+
+// 將 JSON 以換行結尾並分包（20 bytes/包）安全送出，相容所有裝置 MTU
+void sendBleJson(bool includeWave) {
+  if (!deviceConnected || pTxChar == nullptr) return;
+
+  String json;
+  json.reserve(320);
+  json = "{";
+  json += "\"seq\":" + String(dataSeq) + ",";
+  json += "\"measuring\":" + String(isMeasuring ? "true" : "false") + ",";
+  json += "\"finger\":" + String(fingerDetected ? "true" : "false") + ",";
+  json += "\"hr\":" + String(displayHR) + ",";
+  json += "\"spo2\":" + String(displaySpO2) + ",";
+  json += "\"sqi\":" + String(signalQuality) + ",";
+  json += "\"battV\":" + String(battVoltage, 2) + ",";
+  json += "\"battPct\":" + String(battPercent) + ",";
+  json += "\"wave\":[";
+  if (includeWave) {
+    // 只傳最新 25 筆（1 秒波形）大幅降低藍牙封包量
+    for (int i = WAVE_LEN - 25; i < WAVE_LEN; i++) {
+      json += String(waveBuf[i]);
+      if (i < WAVE_LEN - 1) json += ",";
+    }
+  }
+  json += "]}\n";
+
+  const int chunkSize = 20;
+  int totalLen = json.length();
+  for (int i = 0; i < totalLen; i += chunkSize) {
+    if (!deviceConnected) break;
+    int len = min(chunkSize, totalLen - i);
+    pTxChar->setValue((uint8_t*)(json.c_str() + i), len);
+    pTxChar->notify();
+    delay(6);
+  }
+}
+
+// ====== 3. 25Hz PPG 波峰心率演算法 + 波形提取 + 訊號品質評估 ======
+float calcHeartRate25Hz(uint32_t* buf, int len, float* outMaxAc, int* outSqi) {
+  float smooth[BUFFER_LEN];
+  float ac[BUFFER_LEN] = {0};
+
+  smooth[0] = buf[0];
+  smooth[len - 1] = buf[len - 1];
+  for (int i = 1; i < len - 1; i++) {
+    smooth[i] = (buf[i - 1] + buf[i] + buf[i + 1]) / 3.0f;
+  }
+
+  float maxAc = 0;
+  for (int i = 8; i < len - 8; i++) {
+    float sum = 0;
+    for (int j = i - 7; j <= i + 7; j++) sum += smooth[j];
+    float baseline = sum / 15.0f;
+    ac[i] = baseline - smooth[i];
+    if (ac[i] > maxAc) maxAc = ac[i];
+  }
+  *outMaxAc = maxAc;
+
+  for (int i = 0; i < WAVE_LEN; i++) {
+    waveBuf[i] = (int)round(ac[i + 10]);
+  }
+
+  if (maxAc < 40.0f) {
+    *outSqi = 0;
+    return 0;
+  }
+
+  float threshold = maxAc * 0.30f;
+  int peaks[15];
+  int peakCount = 0;
+
+  for (int i = 9; i < len - 9; i++) {
+    if (ac[i] > threshold && ac[i] > ac[i - 1] && ac[i] >= ac[i + 1]) {
+      if (peakCount == 0) {
+        peaks[peakCount++] = i;
+      } else {
+        int lastIdx = peaks[peakCount - 1];
+        if (i - lastIdx < 10) {
+          if (ac[i] > ac[lastIdx]) peaks[peakCount - 1] = i;
+        } else if (peakCount < 15) {
+          peaks[peakCount++] = i;
+        }
+      }
+    }
+  }
+
+  if (peakCount < 2) {
+    *outSqi = 1;
+    return 0;
+  }
+
+  float sumDiff = 0;
+  int validIntervals = 0;
+  for (int i = 1; i < peakCount; i++) {
+    int diff = peaks[i] - peaks[i - 1];
+    if (diff >= 10 && diff <= 33) {
+      sumDiff += diff;
+      validIntervals++;
+    }
+  }
+
+  if (validIntervals == 0) {
+    *outSqi = 1;
+    return 0;
+  }
+
+  *outSqi = (maxAc >= 80.0f && validIntervals >= 2) ? 2 : 1;
+  return 1500.0f / (sumDiff / validIntervals);
+}
+
+void resetFilters() {
+  sampleIdx = 0;
+  emaHR = 0;
+  emaSpO2 = 0;
+  displayHR = 0;
+  displaySpO2 = 0;
+  signalQuality = 0;
+  for (int i = 0; i < WAVE_LEN; i++) waveBuf[i] = 0;
+}
+
+// ====== 4. 初始化 ======
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  analogReadResolution(12);
+  updateBatteryStatus();
+
+  Wire.begin();
+  if (!particleSensor.begin(Wire, I2C_SPEED_STANDARD)) {
+    Serial.println("找不到 MAX30102！請檢查 3V3 / GND / D4(SDA) / D5(SCL) 接線。");
+    while (1) delay(100);
+  }
+
+  byte ledBrightness = 40;
+  byte sampleAverage = 4;
+  byte ledMode = 2;
+  int sampleRate = 100;
+  int pulseWidth = 411;
+  int adcRange = 4096;
+  particleSensor.setup(ledBrightness, sampleAverage, ledMode, sampleRate, pulseWidth, adcRange);
+
+  // 啟動 BLE 廣播
+  BLEDevice::init(BLE_DEVICE_NAME);
+  pServer = BLEDevice::createServer();
+  pServer->setCallbacks(new ServerCallbacks());
+
+  BLEService* pService = pServer->createService(SERVICE_UUID);
+
+  pTxChar = pService->createCharacteristic(
+    CHAR_UUID_TX,
+    BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pTxChar->addDescriptor(new BLE2902());
+
+  BLECharacteristic* pRxChar = pService->createCharacteristic(
+    CHAR_UUID_RX,
+    BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
+  );
+  pRxChar->setCallbacks(new RxCallbacks());
+
+  pService->start();
+
+  BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
+  pAdvertising->addServiceUUID(SERVICE_UUID);
+  pAdvertising->setScanResponse(true);
+  pAdvertising->setMinPreferred(0x06);
+  BLEDevice::startAdvertising();
+
+  Serial.println("\n=== BLE 廣播已啟動 ===");
+  Serial.print("裝置名稱：");
+  Serial.println(BLE_DEVICE_NAME);
+}
+
+// ====== 5. 主迴圈 ======
+void loop() {
+  // 處理斷線後自動重新廣播
+  if (!deviceConnected && oldDeviceConnected) {
+    delay(300);
+    pServer->startAdvertising();
+    Serial.println(">>> 重新開啟 BLE 廣播");
+    oldDeviceConnected = false;
+  }
+  if (deviceConnected && !oldDeviceConnected) {
+    oldDeviceConnected = true;
+    delay(200);
+    sendBleJson(false); // 剛連線時立刻回報一次目前狀態與電量
+  }
+
+  // 處理來自網頁的暫停／開始指令
+  if (toggleRequested) {
+    toggleRequested = false;
+    isMeasuring = !isMeasuring;
+    resetFilters();
+    if (isMeasuring) {
+      particleSensor.wakeUp();
+      Serial.println(">>> BLE 指令：開始量測");
+    } else {
+      particleSensor.shutDown();
+      fingerDetected = false;
+      Serial.println(">>> BLE 指令：暫停量測");
+    }
+    sendBleJson(false);
+  }
+
+  // 每 3 秒更新一次電池電量
+  if (millis() - lastBattReadMs >= BATT_INTERVAL_MS) {
+    lastBattReadMs = millis();
+    updateBatteryStatus();
+  }
+
+  // 暫停量測或未放手指時，每秒推送一次狀態與電量給網頁
+  if (!isMeasuring) {
+    if (deviceConnected && millis() - lastIdlePushMs >= 1000) {
+      lastIdlePushMs = millis();
+      sendBleJson(false);
+    }
+    delay(30);
+    return;
+  }
+
+  particleSensor.check();
+
+  while (particleSensor.available()) {
+    uint32_t red = particleSensor.getRed();
+    uint32_t ir  = particleSensor.getIR();
+    particleSensor.nextSample();
+
+    if (ir < 50000) {
+      if (fingerDetected) {
+        fingerDetected = false;
+        resetFilters();
+        sendBleJson(false);
+      }
+      continue;
+    }
+
+    fingerDetected = true;
+    redBuffer[sampleIdx] = red;
+    irBuffer[sampleIdx]  = ir;
+    sampleIdx++;
+
+    if (sampleIdx >= BUFFER_LEN) {
+      float maxAc = 0;
+      int sqi = 0;
+      float bpm = calcHeartRate25Hz(irBuffer, BUFFER_LEN, &maxAc, &sqi);
+      signalQuality = sqi;
+
+      if (sqi > 0 && bpm >= 45.0f && bpm <= 150.0f) {
+        if (emaHR == 0) {
+          emaHR = bpm;
+        } else if (fabsf(bpm - emaHR) <= 25.0f) {
+          emaHR = (emaHR * 0.70f) + (bpm * 0.30f);
+        }
+        displayHR = (int)round(emaHR);
+      }
+
+      maxim_heart_rate_and_oxygen_saturation(
+        irBuffer, BUFFER_LEN, redBuffer,
+        &spo2, &validSPO2, &dummyHR, &validDummyHR
+      );
+      if (sqi > 0 && validSPO2 && spo2 >= 85 && spo2 <= 100) {
+        if (emaSpO2 == 0) {
+          emaSpO2 = spo2;
+        } else {
+          emaSpO2 = (emaSpO2 * 0.75f) + (spo2 * 0.25f);
+        }
+        displaySpO2 = (int)round(emaSpO2);
+      }
+
+      dataSeq++;
+      sendBleJson(true);
+
+      Serial.printf("IR: %lu | AC: %.0f | SQI: %d | HR: %d BPM | SpO2: %d %% | BATT: %.2fV (%d%%)\n",
+                    (unsigned long)ir, maxAc, signalQuality, displayHR, displaySpO2, battVoltage, battPercent);
+
+      for (int i = 25; i < BUFFER_LEN; i++) {
+        redBuffer[i - 25] = redBuffer[i];
+        irBuffer[i - 25]  = irBuffer[i];
+      }
+      sampleIdx = 75;
+    }
+  }
+
+  // 未放手指時也每秒更新一次電量與狀態給網頁
+  if (!fingerDetected && deviceConnected && millis() - lastIdlePushMs >= 1000) {
+    lastIdlePushMs = millis();
+    sendBleJson(false);
+  }
+}
