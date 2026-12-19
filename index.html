@@ -2,6 +2,7 @@
 <html lang="zh-TW">
 <head>
   <meta charset="UTF-8">
+  <meta name="google" content="notranslate">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>生理監視器 | ESP32-S3 PLUS (BLE)</title>
   <style>
@@ -342,7 +343,6 @@
   </div>
 
   <script>
-    // ====== BLE UUID 設定（與 ESP32 一致） ======
     const SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
     const CHAR_UUID_RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
     const CHAR_UUID_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
@@ -355,7 +355,7 @@
     const textEncoder = new TextEncoder();
 
     let soundEnabled = false;
-    let beatMode = 0; // 0=關, 1=標準, 2=高頻
+    let beatMode = 0;
     let audioCtx = null;
     let logs = [];
     let lastSeq = -1;
@@ -364,7 +364,6 @@
     let lastAxisUpdateMs = 0;
     let latestData = { measuring: false, finger: false, hr: 0, spo2: 0, sqi: 0 };
 
-    // ====== 樣條插值 + 防斷層掃描引擎 ======
     const canvas = document.getElementById('ppgCanvas');
     const ctx = canvas.getContext('2d');
     const yMaxEl = document.getElementById('yMax');
@@ -457,11 +456,11 @@
           const s2 = playBuf[2];
           playBuf.shift();
 
-          const abs1 = Math.abs(s1);
+          const abs1 = Math.min(Math.abs(s1), 1500);
           if (abs1 > smoothScale) {
             smoothScale = smoothScale * 0.85 + abs1 * 0.15;
           } else {
-            smoothScale = Math.max(100, smoothScale * 0.996);
+            smoothScale = Math.max(100, smoothScale * 0.985);
           }
 
           if (latestData.hr >= 40 && s1 > s0 && s1 >= s2 && s1 > smoothScale * 0.32) {
@@ -636,7 +635,6 @@
       }
     }
 
-    // ====== Web Bluetooth 連線與資料接收 ======
     async function toggleBleConnection() {
       if (!navigator.bluetooth) {
         alert('此瀏覽器不支援 Web Bluetooth！\n電腦/Android 請用 Chrome 或 Edge；iPhone 請使用 Bluefy 瀏覽器開啟此網頁。');
@@ -696,6 +694,7 @@
       latestData = { measuring: false, finger: false, hr: 0, spo2: 0, sqi: 0 };
       playBuf = [];
       lastSeq = -1;
+      smoothScale = 150;
       rxBuffer = '';
       updatePiMeter(0);
     }
@@ -745,6 +744,7 @@
         btn.className = 'btn-main-start';
         playBuf = [];
         lastSeq = -1;
+        smoothScale = 150;
         updatePiMeter(0);
         return;
       }
@@ -762,6 +762,7 @@
         document.getElementById('spo2').textContent = '--';
         playBuf = [];
         lastSeq = -1;
+        smoothScale = 150;
         updatePiMeter(0);
         return;
       }
